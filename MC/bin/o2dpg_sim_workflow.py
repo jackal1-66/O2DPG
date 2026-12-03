@@ -922,11 +922,11 @@ for tf in range(1, NTIMEFRAMES + 1):
    # ----  transport task -------
    # produce QED background for PbPb collissions
 
+   # recompute the number of workers to increase CPU efficiency
+   NWORKERS_TF = compute_n_workers(INTRATE, COLTYPE, n_workers_user = NWORKERS) if (not args.force_n_workers) else NWORKERS
+
    QEDdigiargs = ""
    if includeQED:
-     # recompute the number of workers to increase CPU efficiency
-     NWORKERS_TF = compute_n_workers(INTRATE, COLTYPE, n_workers_user = NWORKERS) if (not args.force_n_workers) else NWORKERS
-
      qedneeds=[GRP_TASK['name'], PreCollContextTask['name'], QEDModelDownloadTask['name']]
      # The fast generator stays single-threaded on purpose
      # mem: measured peak RSS is ~0.5 GB per task with the default --chunk of
@@ -944,15 +944,21 @@ for tf in range(1, NTIMEFRAMES + 1):
      qed_detectorlist = ' ITS MFT FT0 FV0 FDD '
      if args.detectorList == 'ALICE2.1':
          qed_detectorlist = qed_detectorlist.replace('ITS', 'IT3')
-   #   QED_task['cmd'] = 'o2-sim -e TGeant3 --field ccdb -j ' + str('1') +  ' -o qed'                                   \
-   #                      + ' -n ' + str(NEventsQED) + ' -m ' + qed_detectorlist                                        \
-   #                      + ('', ' --timestamp ' + str(args.timestamp))[args.timestamp!=-1] + ' --run ' + str(args.run) \
-   #                      + ' --seed ' + str(TFSEED)                                                                    \
-   #                      + ' -g extgen '                                                                               \
-   #                      + ' --detectorList ' + args.detectorList + ' '                                                \
-   #                      + QEDCONFKEY
-   # Replace the normal simulation with the fastgen simulation
-     QED_task['cmd'] = 'o2-generators-qed-fast-gen -j 1 -n ' + str(NEventsQED) + ' -s ' + str(TFSEED) + ' -d ALICE2'
+     useQEDFastGen = args.detectorList == 'ALICE2' # the fast generator has models for ITS, MFT, FT0, FV0, FDD only (no IT3)
+     if not useQEDFastGen:
+       QED_task['cmd'] = 'o2-sim -e TGeant3 --field ccdb -j ' + str('1') +  ' -o qed'                                   \
+                         + ' -n ' + str(NEventsQED) + ' -m ' + qed_detectorlist                                        \
+                         + ('', ' --timestamp ' + str(args.timestamp))[args.timestamp!=-1] + ' --run ' + str(args.run) \
+                         + ' --seed ' + str(TFSEED)                                                                    \
+                         + ' -g extgen '                                                                               \
+                         + ' --detectorList ' + args.detectorList + ' '                                                \
+                         + QEDCONFKEY
+     else:
+       # Fast generator. Hits get their channel / chip IDs (and ITS / MFT their chip-frame segments) from the aligned
+       # geometry the digitisers load: o2sim_geometry-aligned.root of this timeframe, linked by linkGRP_<tf> (dependency
+       # added below). Without it every hit would get ID 0.
+       QED_task['cmd'] = 'o2-generators-qed-fast-gen -j 1 -n ' + str(NEventsQED) + ' -s ' + str(TFSEED) + ' -d ALICE2' \
+                         + ' --geometry o2sim_geometry-aligned.root'
      # NOTE: the fast generator does not produce qedgenparam.ini, so the xSectionQED
      # cross-check of the o2-sim path does not apply; the expected value is used directly below.
      # TODO: propagate the Xsecion ratio dynamically
@@ -1109,6 +1115,8 @@ for tf in range(1, NTIMEFRAMES + 1):
       LinkGRPFileTask=createTask(name='linkGRP_'+str(tf), needs=[SGNtask['name']], tf=tf, cwd=timeframeworkdir, cpu='0', mem='0')
       LinkGRPFileTask['cmd']='ln -nsf ' + signalprefix + '_grp.root o2sim_grp.root ; ln -nsf ' + signalprefix + '_geometry.root o2sim_geometry.root; ln -nsf ' + signalprefix + '_geometry-aligned.root o2sim_geometry-aligned.root'
    workflow['stages'].append(LinkGRPFileTask)
+   if includeQED and useQEDFastGen:
+     QED_task['needs'] += [LinkGRPFileTask['name']] # the fast generator reads the timeframe's aligned geometry
 
    # ------------------
    # digitization steps
