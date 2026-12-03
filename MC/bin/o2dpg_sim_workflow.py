@@ -87,6 +87,12 @@ parser.add_argument('-field',help='L3 field rounded to kGauss, allowed values: +
 qed_group = parser.add_mutually_exclusive_group()
 qed_group.add_argument('--with-qed', dest='with_qed', action='store_true', default=False, help='Force-enable QED background contribution (on by default for same-species heavy-ion collisions such as Pb-Pb)')
 qed_group.add_argument('--no-qed', dest='no_qed', action='store_true', default=False, help='Force-disable QED background contribution, even for same-species heavy-ion collisions where it is enabled by default')
+parser.add_argument('--qed-mode', choices=['geant', 'fastgen', 'inject'], default='fastgen',
+                    help='How QED hits are produced: geant = o2-sim (TGeant3) task, fastgen = o2-generators-qed-fast-gen task writing hit files, '
+                         'inject = no QED task, the digitisers generate the QED hits in memory with the fast generator. '
+                         'geant is always used for ALICE2.1 (no fast model for IT3)')
+parser.add_argument('--qed-fastgen-models', default='', help='Artefact directory of the QED fast generator (default: production models from $O2_ROOT/share/Generators/QEDFastGen + CCDB download)')
+parser.add_argument('--qed-fastgen-no-geometry', action='store_true', help='QED fast generator without geometry (--geometry none): all channel / chip IDs 0, as in the 9 Sep 2026 version')
 
 parser.add_argument('-ptHatMin',help='pT hard minimum when no bin requested', default=0)
 parser.add_argument('-ptHatMax',help='pT hard maximum when no bin requested', default=-1)
@@ -739,7 +745,17 @@ if includeQED:
 # ${ALICEO2_CCDB_LOCALCACHE}/QEDFastGen; the per-timeframe qedsim tasks depend
 # on this task and only read the cached files, so nothing is downloaded twice
 # and no two tasks ever write the cache concurrently
-if includeQED:
+QEDMODE = args.qed_mode
+if includeQED and useIT3 and QEDMODE != 'geant':
+   print('o2dpg_sim_workflow: Warning! No QED fast generator model for IT3: using --qed-mode geant')
+   QEDMODE = 'geant'
+QEDUseFastGen = includeQED and QEDMODE in ['fastgen', 'inject']
+QEDHasTask = includeQED and QEDMODE in ['geant', 'fastgen'] # inject: the digitisers produce the QED hits
+QEDFastGenArgs = ''
+if args.qed_fastgen_models != '':
+   QEDFastGenArgs += ' -m ' + args.qed_fastgen_models
+QEDModelDownloadTask = None
+if QEDUseFastGen and args.qed_fastgen_models == '':
    QEDModelDownloadTask = createTask(name='qedmodeldownload', needs=[], cpu=1, mem='500')
    QEDModelDownloadTask['cmd'] = 'o2-generators-qed-fast-gen --download-models -d ALICE2'
    workflow['stages'].append(QEDModelDownloadTask)
@@ -926,8 +942,15 @@ for tf in range(1, NTIMEFRAMES + 1):
    NWORKERS_TF = compute_n_workers(INTRATE, COLTYPE, n_workers_user = NWORKERS) if (not args.force_n_workers) else NWORKERS
 
    QEDdigiargs = ""
-   if includeQED:
-     qedneeds=[GRP_TASK['name'], PreCollContextTask['name'], QEDModelDownloadTask['name']]
+   QEDinjectargs = "" # digitiser options of --qed-mode inject (only for the tasks digitising ITS, MFT, FT0, FV0, FDD)
+   if includeQED and QEDMODE == 'inject':
+     QEDdigiargs=' --simPrefixQED qed' +  ' --qed-x-section-ratio ' + str(QEDXSecExpected[COLTYPE]/XSecSys[COLTYPE])
+     QEDinjectargs = ' --qed-fastgen-nevents ' + str(NEventsQED) + ' --qed-fastgen-seed ' + str(TFSEED) \
+                     + ' --qed-fastgen-models ' + (args.qed_fastgen_models if args.qed_fastgen_models != '' else '${O2_ROOT}/share/Generators/QEDFastGen')
+   if QEDHasTask:
+     qedneeds=[GRP_TASK['name'], PreCollContextTask['name']]
+     if QEDModelDownloadTask != None:
+       qedneeds += [QEDModelDownloadTask['name']]
      # The fast generator stays single-threaded on purpose
      # mem: measured peak RSS is ~0.5 GB per task with the default --chunk of
      # 20000 events. 1 GB declared as loose cut
@@ -941,11 +964,8 @@ for tf in range(1, NTIMEFRAMES + 1):
      # determine final conf key for QED simulation
      QEDBaseConfig = "GeneratorExternal.fileName=$O2_ROOT/share/Generators/external/QEDLoader.C;QEDGenParam.yMin=-7;QEDGenParam.yMax=7;QEDGenParam.ptMin=0.001;QEDGenParam.ptMax=1.;QEDGenParam.xSectionHad="+str(XSecSys[COLTYPE])+";QEDGenParam.Z="+str(Zsys[COLTYPE])+";QEDGenParam.cmEnergy="+str(ECMS)+";Diamond.width[2]=6.;"
      QEDCONFKEY = constructConfigKeyArg(create_geant_config(args, QEDBaseConfig + args.confKeyQED))
-     qed_detectorlist = ' ITS MFT FT0 FV0 FDD '
-     if args.detectorList == 'ALICE2.1':
-         qed_detectorlist = qed_detectorlist.replace('ITS', 'IT3')
-     useQEDFastGen = args.detectorList == 'ALICE2' # the fast generator has models for ITS, MFT, FT0, FV0, FDD only (no IT3)
-     if not useQEDFastGen:
+     qed_detectorlist = ' ' + ' '.join(det for det in ['IT3' if useIT3 else 'ITS', 'MFT', 'FT0', 'FV0', 'FDD'] if det in builtModules) + ' '
+     if QEDMODE == 'geant':
        QED_task['cmd'] = 'o2-sim -e TGeant3 --field ccdb -j ' + str('1') +  ' -o qed'                                   \
                          + ' -n ' + str(NEventsQED) + ' -m ' + qed_detectorlist                                        \
                          + ('', ' --timestamp ' + str(args.timestamp))[args.timestamp!=-1] + ' --run ' + str(args.run) \
@@ -953,14 +973,17 @@ for tf in range(1, NTIMEFRAMES + 1):
                          + ' -g extgen '                                                                               \
                          + ' --detectorList ' + args.detectorList + ' '                                                \
                          + QEDCONFKEY
+       QED_task['cmd'] += '; RC=$?; QEDXSecCheck=`grep xSectionQED qedgenparam.ini | sed \'s/xSectionQED=//\'`'
+       QED_task['cmd'] += '; echo "CheckXSection ' + str(QEDXSecExpected[COLTYPE]) + ' = $QEDXSecCheck"; [[ ${RC} == 0 ]]'
      else:
        # Fast generator. Hits get their channel / chip IDs (and ITS / MFT their chip-frame segments) from the aligned
        # geometry the digitisers load: o2sim_geometry-aligned.root of this timeframe, linked by linkGRP_<tf> (dependency
-       # added below). Without it every hit would get ID 0.
+       # added below). Without it (--qed-fastgen-no-geometry) every hit gets ID 0.
+       # NOTE: the fast generator does not produce qedgenparam.ini, so the xSectionQED
+       # cross-check of the o2-sim path does not apply; the expected value is used directly below.
        QED_task['cmd'] = 'o2-generators-qed-fast-gen -j 1 -n ' + str(NEventsQED) + ' -s ' + str(TFSEED) + ' -d ALICE2' \
-                         + ' --geometry o2sim_geometry-aligned.root'
-     # NOTE: the fast generator does not produce qedgenparam.ini, so the xSectionQED
-     # cross-check of the o2-sim path does not apply; the expected value is used directly below.
+                         + QEDFastGenArgs                                                                              \
+                         + ' --geometry ' + ('none' if args.qed_fastgen_no_geometry else 'o2sim_geometry-aligned.root')
      # TODO: propagate the Xsecion ratio dynamically
      QEDdigiargs=' --simPrefixQED qed' +  ' --qed-x-section-ratio ' + str(QEDXSecExpected[COLTYPE]/XSecSys[COLTYPE])
      workflow['stages'].append(QED_task)
@@ -1115,7 +1138,7 @@ for tf in range(1, NTIMEFRAMES + 1):
       LinkGRPFileTask=createTask(name='linkGRP_'+str(tf), needs=[SGNtask['name']], tf=tf, cwd=timeframeworkdir, cpu='0', mem='0')
       LinkGRPFileTask['cmd']='ln -nsf ' + signalprefix + '_grp.root o2sim_grp.root ; ln -nsf ' + signalprefix + '_geometry.root o2sim_geometry.root; ln -nsf ' + signalprefix + '_geometry-aligned.root o2sim_geometry-aligned.root'
    workflow['stages'].append(LinkGRPFileTask)
-   if includeQED and useQEDFastGen:
+   if QEDHasTask and QEDMODE == 'fastgen' and not args.qed_fastgen_no_geometry:
      QED_task['needs'] += [LinkGRPFileTask['name']] # the fast generator reads the timeframe's aligned geometry
 
    # ------------------
@@ -1195,7 +1218,7 @@ for tf in range(1, NTIMEFRAMES + 1):
    # This task creates the basic setup for all digitizers! all digitization configKeyValues need to be given here
    # The purpose of this short task is to generate the digi INI file which all other tasks may use
    contextneeds = [LinkGRPFileTask['name'], SGNtask['name']]
-   if includeQED:
+   if QEDHasTask:
      contextneeds += [QED_task['name']]
    ContextTask = createTask(name='digicontext_'+str(tf), needs=contextneeds, tf=tf, cwd=timeframeworkdir, lab=["DIGI"], cpu='1')
    # this is just to have the digitizer ini file
@@ -1273,12 +1296,16 @@ for tf in range(1, NTIMEFRAMES + 1):
    # these are digitizers which are single threaded
    def createRestDigiTask(name, det='ALLSMALLER'):
       tneeds =[ContextTask['name']]
-      if includeQED == True:
+      if QEDHasTask:
         tneeds += [QED_task['name']]
+      if QEDModelDownloadTask != None and QEDMODE == 'inject':
+        tneeds += [QEDModelDownloadTask['name']]
       commondigicmd = '${O2_ROOT}/bin/o2-sim-digitizer-workflow ' + getDPL_global_options() + ' -n ' + str(args.ns) + simsoption \
                       + ' --interactionRate ' + str(INTRATE) + '  --incontext ' + str(CONTEXTFILE) + ' --disable-write-ini'      \
                       + putConfigValues(["MFTAlpideParam", "ITSAlpideParam", "IT3DigitizerParam" if useIT3 else "ITSDigitizerParam"],
                                            localCF={"DigiParams.seed" : str(TFSEED), "MCHDigitizer.seed" : str(TFSEED)}) + QEDdigiargs
+      if det in ['ALLSMALLER', 'ITS', 'MFT', 'FDD']: # digitisers reading QED hits
+        commondigicmd += QEDinjectargs
 
       if det=='ALLSMALLER': # here we combine all smaller digits in one DPL workflow
          if usebkgcache:
@@ -1330,8 +1357,10 @@ for tf in range(1, NTIMEFRAMES + 1):
    # detectors serving CTP need to be treated somewhat special since CTP needs
    # these inputs at the same time --> still need to be made better.
    tneeds = [ContextTask['name']]
-   if includeQED:
+   if QEDHasTask:
      tneeds += [QED_task['name']]
+   if QEDModelDownloadTask != None and QEDMODE == 'inject':
+     tneeds += [QEDModelDownloadTask['name']]
    FT0FV0EMCCTPDIGItask = createTask(name="ft0fv0emcctp_digi_" + str(tf), needs=tneeds,
                                      tf=tf, cwd=timeframeworkdir, lab=["DIGI","SMALLDIGI"], cpu='1')
    FT0FV0EMCCTPDIGItask['cmd'] = ('','ln -nfs ../bkg_HitsFT0.root . ; ln -nfs ../bkg_HitsFV0.root . ; ln -nfs ../bkg_HitsEMC.root; ln -nfs ../bkg_Kine.root; ')[doembedding]
@@ -1349,6 +1378,7 @@ for tf in range(1, NTIMEFRAMES + 1):
       ('--combine-devices','')[args.no_combine_dpl_devices],
       ('',' --disable-mc')[args.no_mc_labels],
       QEDdigiargs,
+      QEDinjectargs,
       '--forceSelectedDets'], configname = 'ft0fv0emcctp_digi')
 
    workflow['stages'].append(FT0FV0EMCCTPDIGItask)
